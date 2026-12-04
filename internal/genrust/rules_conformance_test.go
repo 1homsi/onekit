@@ -1,6 +1,7 @@
 package genrust
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -78,9 +79,13 @@ func TestGeneratedRustRulesMatchTheReferenceEvaluator(t *testing.T) {
 
 	cmd := cargoCommand(dir, "run", "--quiet")
 	cmd.Stdin = strings.NewReader(strings.Join(conformance.Inputs, "\n") + "\n")
-	out, err := cmd.CombinedOutput()
+	// Only stdout carries result lines; cargo writes its own diagnostics, such as
+	// unused-dependency warnings, to stderr.
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("generated crate failed: %v\n%s", err, out)
+		t.Fatalf("generated crate failed: %v\n%s%s", err, out, stderr.Bytes())
 	}
 	got := strings.Split(strings.TrimSuffix(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n"), "\n")
 	if len(got) != len(want) {
