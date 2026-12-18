@@ -11,12 +11,22 @@ import (
 	"github.com/1homsi/onekit/internal/onkir"
 )
 
+const (
+	skipOptionIsNone   = "Option::is_none"
+	skipVecIsEmpty     = "Vec::is_empty"
+	skipStringIsEmpty  = "String::is_empty"
+	skipHashMapIsEmpty = "std::collections::HashMap::is_empty"
+	skipIsNoneOrEmpty  = "is_none_or_empty"
+)
+
 type typeFeatures struct {
-	bytes     bool
-	intString bool
-	email     bool
-	empty     bool
-	nullable  bool
+	bytes           bool
+	intString       bool
+	email           bool
+	empty           bool
+	nullable        bool
+	omissionHelpers bool
+	skipHelpers     map[string]bool
 }
 
 func GenerateTypes(file *onkir.File) []byte {
@@ -58,7 +68,7 @@ func GenerateTypesWithResolver(file *onkir.File, resolver PackageResolver) []byt
 }
 
 func collectTypeFeatures(file *onkir.File) typeFeatures {
-	var features typeFeatures
+	features := typeFeatures{skipHelpers: map[string]bool{}}
 	var inspectMessage func(*onkir.Message)
 	inspectMessage = func(message *onkir.Message) {
 		for _, field := range message.Fields {
@@ -82,6 +92,14 @@ func collectTypeFeatures(file *onkir.File) typeFeatures {
 			}
 			if field.Oneof != nil && slices.ContainsFunc(field.Oneof.Variants, isBytesVariant) {
 				features.bytes = true
+			}
+			if existingFieldSkipFunction(field) == "" {
+				if skip := omissionSkipFunction(field); skip != "" {
+					features.omissionHelpers = true
+					if strings.HasPrefix(skip, "__onk_") {
+						features.skipHelpers[skip] = true
+					}
+				}
 			}
 			for _, decorator := range field.Decorators {
 				if decorator.Name == decoratorEmail {
@@ -188,6 +206,47 @@ func writeSerdeHelpers(p *Printer, features typeFeatures) {
 		p.P("}")
 		p.Blank()
 	}
+	writeOmissionHelpers(p, features)
+}
+
+func writeOmissionHelpers(p *Printer, features typeFeatures) {
+	if !features.omissionHelpers {
+		return
+	}
+	p.P("#[allow(dead_code)]")
+	p.P("fn __onk_is_false(value: &bool) -> bool {")
+	p.Indent()
+	p.P("!*value")
+	p.Dedent()
+	p.P("}")
+	for _, spec := range []struct {
+		helper string
+		typ    string
+	}{
+		{"__onk_is_zero_i8", "i8"},
+		{"__onk_is_zero_i16", "i16"},
+		{"__onk_is_zero_i32", "i32"},
+		{"__onk_is_zero_i64", "i64"},
+		{"__onk_is_zero_u8", "u8"},
+		{"__onk_is_zero_u16", "u16"},
+		{"__onk_is_zero_u32", "u32"},
+		{"__onk_is_zero_u64", "u64"},
+		{"__onk_is_zero_usize", "usize"},
+		{"__onk_is_zero_isize", "isize"},
+		{"__onk_is_zero_f32", "f32"},
+		{"__onk_is_zero_f64", "f64"},
+	} {
+		if !features.skipHelpers[spec.helper] {
+			continue
+		}
+		p.P("#[allow(dead_code)]")
+		p.P("fn ", spec.helper, "(value: &", spec.typ, ") -> bool {")
+		p.Indent()
+		p.P("*value == 0 as ", spec.typ)
+		p.Dedent()
+		p.P("}")
+	}
+	p.Blank()
 }
 
 func writeIntegerStringModules(p *Printer) {
@@ -547,42 +606,106 @@ func rustFieldType(p *Printer, field *onkir.Field) string {
 func fieldSerdeOptions(field *onkir.Field) string {
 	var options []string
 	empty := emptyBehavior(field)
-	rootUnwrap := field.Message != nil && rootUnwrapField(field.Message) == field
-	if field.Oneof != nil {
-		options = append(options, `skip_serializing_if = "Option::is_none"`)
-	}
-	if field.Optional && empty == "" && !rootUnwrap {
-		options = append(options, `skip_serializing_if = "Option::is_none"`)
+	if skip := existingFieldSkipFunction(field); skip != "" {
+		options = append(options, `skip_serializing_if = "`+skip+`"`)
 	}
 	if field.Nullable {
 		options = append(options, `deserialize_with = "double_option"`)
-	}
-	if field.Repeated && !rootUnwrap && !field.EmitZero {
-		options = append(options, `skip_serializing_if = "Vec::is_empty"`)
-	}
-	if isStringTimestamp(field) && !field.Optional && !field.Repeated && !rootUnwrap {
-		options = append(options, `skip_serializing_if = "String::is_empty"`)
-	}
-	if field.Type != nil && field.Type.Kind == onkir.KindMap && !rootUnwrap && !field.EmitZero {
-		options = append(options, `skip_serializing_if = "std::collections::HashMap::is_empty"`)
 	}
 	if _, ok := flattenPrefix(field); ok {
 		moduleName := prefixModuleName(field)
 		options = append(options, "flatten", `with = "`+moduleName+`"`)
 	}
-	switch empty {
-	case "omit":
-		options = append(options, `skip_serializing_if = "is_none_or_empty"`)
-	case "null":
+	if empty == "null" {
 		options = append(options, `serialize_with = "serialize_empty_as_null"`)
 	}
 	if module := serdeModuleForField(field); module != "" {
 		options = append(options, `with = "`+module+`"`)
 	}
+	if existingFieldSkipFunction(field) == "" {
+		if skip := omissionSkipFunction(field); skip != "" {
+			options = append(options, `skip_serializing_if = "`+skip+`"`)
+		}
+	}
 	if len(options) == 0 {
 		return ""
 	}
 	return ", " + strings.Join(options, ", ")
+}
+
+func existingFieldSkipFunction(field *onkir.Field) string {
+	empty := emptyBehavior(field)
+	rootUnwrap := field.Message != nil && rootUnwrapField(field.Message) == field
+	switch {
+	case field.Repeated && !rootUnwrap && !field.EmitZero:
+		return skipVecIsEmpty
+	case field.Oneof != nil:
+		return skipOptionIsNone
+	case field.Optional && empty == "" && !rootUnwrap:
+		return skipOptionIsNone
+	case isStringTimestamp(field) && !field.Optional && !field.Repeated && !rootUnwrap:
+		return skipStringIsEmpty
+	case field.Type != nil && field.Type.Kind == onkir.KindMap && !rootUnwrap && !field.EmitZero:
+		return skipHashMapIsEmpty
+	case empty == "omit":
+		return skipIsNoneOrEmpty
+	default:
+		return ""
+	}
+}
+
+func omissionSkipFunction(field *onkir.Field) string {
+	if field.EmitZero {
+		return ""
+	}
+	if field.Message != nil && rootUnwrapField(field.Message) == field {
+		return ""
+	}
+	if field.Repeated {
+		return skipVecIsEmpty
+	}
+	if field.Oneof != nil || field.Type == nil {
+		return ""
+	}
+	if field.Optional || field.Nullable {
+		return ""
+	}
+	if field.Type.Kind != onkir.KindScalar {
+		return ""
+	}
+	module := serdeModuleForField(field)
+	if module == "serde_i64_string" || module == "serde_u64_string" {
+		return ""
+	}
+	switch field.Type.Scalar {
+	case onkir.ScalarString:
+		return skipStringIsEmpty
+	case onkir.ScalarBool:
+		return "__onk_is_false"
+	case onkir.ScalarInt32:
+		return "__onk_is_zero_i32"
+	case onkir.ScalarInt64:
+		return "__onk_is_zero_i64"
+	case onkir.ScalarUint32:
+		return "__onk_is_zero_u32"
+	case onkir.ScalarUint64:
+		return "__onk_is_zero_u64"
+	case onkir.ScalarFloat32:
+		return "__onk_is_zero_f32"
+	case onkir.ScalarFloat64:
+		return "__onk_is_zero_f64"
+	case onkir.ScalarBytes:
+		return skipVecIsEmpty
+	case onkir.ScalarTimestamp:
+		switch fieldEncoding(field) {
+		case "unix_seconds", "unix_millis":
+			return "__onk_is_zero_i64"
+		default:
+			return skipStringIsEmpty
+		}
+	default:
+		return ""
+	}
 }
 
 // prefixModuleName names the serde_with module for a @flatten(prefix) field.
@@ -1047,7 +1170,11 @@ func writeRequiredValidation(p *Printer, field *onkir.Field, access string, erro
 	if field.HasDecorator("required") {
 		switch {
 		case field.Optional || field.Oneof != nil || (field.Type != nil && field.Type.Kind == onkir.KindMessage):
-			p.P("if ", access, ".is_none() {")
+			if field.Repeated {
+				p.P("if ", access, ".is_empty() {")
+			} else {
+				p.P("if ", access, ".is_none() {")
+			}
 			p.Indent()
 			errorLine("is required")
 			p.Dedent()
@@ -1199,6 +1326,12 @@ func fieldHasValueValidation(field *onkir.Field) bool {
 }
 
 func validationValue(field *onkir.Field, access string) (string, string, string) {
+	if field.Repeated {
+		if field.Optional {
+			return validationValueVar, "{ let value = &" + access + ";", "}"
+		}
+		return access, "", ""
+	}
 	if field.Nullable {
 		return validationValueVar, "if let Some(Some(value)) = &" + access + " {", "}"
 	}
