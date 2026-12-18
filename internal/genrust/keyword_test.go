@@ -126,10 +126,10 @@ func TestGeneratedRustTypesMungeNonRawKeywords(t *testing.T) {
 		"pub self_: bool,",
 		"pub super_: bool,",
 		"pub crate_: bool,",
-		`#[serde(default, rename = "self")]`,
-		`#[serde(default, rename = "super")]`,
-		`#[serde(default, rename = "crate")]`,
-		`#[serde(default, rename = "Self")]`,
+		`#[serde(default, rename = "self", skip_serializing_if = "__onk_is_false")]`,
+		`#[serde(default, rename = "super", skip_serializing_if = "__onk_is_false")]`,
+		`#[serde(default, rename = "crate", skip_serializing_if = "__onk_is_false")]`,
+		`#[serde(default, rename = "Self", skip_serializing_if = "__onk_is_false")]`,
 		// `type` is raw-escapable and must stay that way.
 		"pub r#type: bool,",
 		// Untouched control field.
@@ -248,7 +248,10 @@ mod generated_tests {
         let value: Flags = serde_json::from_value(wire.clone()).unwrap();
         assert!(value.self_ && value.crate_ && value.ok);
         assert!(!value.super_ && !value.r#type);
-        assert_eq!(serde_json::to_value(&value).unwrap(), wire);
+        assert_eq!(
+            serde_json::to_value(&value).unwrap(),
+            serde_json::json!({"self": true, "crate": true, "ok": true})
+        );
     }
 
     #[test]
