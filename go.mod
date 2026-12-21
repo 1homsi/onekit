@@ -6,7 +6,7 @@ require (
 	github.com/BurntSushi/toml v1.6.0
 	github.com/coder/websocket v1.8.16
 	github.com/pb33f/go-yaml v0.2.0
-	github.com/pb33f/libopenapi v0.45.2
+	github.com/pb33f/libopenapi v0.45.5
 	gopkg.in/yaml.v3 v3.0.1
 	sigs.k8s.io/yaml v1.6.0
 )
